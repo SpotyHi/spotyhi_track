@@ -1,0 +1,99 @@
+name: Sync upstream
+
+# Mirrors the upstream source repository into this one:
+#   - the default branch  -> the "mirror" branch (force-updated)
+#   - every tag           -> the same tags
+#   - every release       -> a release with the same tag and notes
+# Runs every 24 hours, on demand, and when the upstream sends an event.
+on:
+  schedule:
+    - cron: '0 3 * * *' # every day at 03:00 UTC
+  workflow_dispatch:
+  repository_dispatch:
+    types: [upstream-changed]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Read the sync config
+        id: config
+        run: |
+          upstream=$(jq -r '.upstream.repository' sync.config.json)
+          branch=$(jq -r '.upstream.defaultBranch' sync.config.json)
+          mirror=$(jq -r '.mirrorBranch' sync.config.json)
+          tags=$(jq -r '.syncTags' sync.config.json)
+          releases=$(jq -r '.syncReleases' sync.config.json)
+          assets=$(jq -r '.syncReleaseAssets' sync.config.json)
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "mirror=$mirror" >> "$GITHUB_OUTPUT"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "releases=$releases" >> "$GITHUB_OUTPUT"
+          echo "assets=$assets" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the upstream repository
+        run: |
+          git remote add upstream "https://github.com/${{ steps.config.outputs.upstream }}.git" 2>/dev/null || true
+          git fetch upstream --prune --force --tags
+
+      - name: Mirror the default branch
+        run: |
+          upstream_head=$(git rev-parse "upstream/${{ steps.config.outputs.branch }}")
+          mirror_head=$(git ls-remote origin "refs/heads/${{ steps.config.outputs.mirror }}" | cut -f1)
+          if [ "$upstream_head" = "$mirror_head" ]; then
+            echo "Already in sync at $upstream_head."
+            exit 0
+          fi
+          git checkout -B "${{ steps.config.outputs.mirror }}" "upstream/${{ steps.config.outputs.branch }}"
+          git push origin "${{ steps.config.outputs.mirror }}" --force
+
+      - name: Mirror tags
+        if: steps.config.outputs.tags == 'true'
+        run: |
+          if [ -n "$(git tag)" ]; then
+            git push origin --tags --force
+          else
+            echo "No tags upstream."
+          fi
+
+      - name: Mirror releases
+        if: steps.config.outputs.releases == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          UPSTREAM: ${{ steps.config.outputs.upstream }}
+          MIRROR_ASSETS: ${{ steps.config.outputs.assets }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$UPSTREAM" --limit 1000 \
+              --json tagName,isDraft --jq '.[] | select(.isDraft == false) | .tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release view "$tag" --repo "$UPSTREAM" --json name,body --jq '.name'  > /tmp/title.txt
+              gh release view "$tag" --repo "$UPSTREAM" --json name,body --jq '.body' > /tmp/notes.md
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+                  --title "$(cat /tmp/title.txt)" --notes-file /tmp/notes.md
+              echo "Created release $tag."
+            fi
+            if [ "$MIRROR_ASSETS" = "true" ]; then
+              rm -rf /tmp/assets && mkdir -p /tmp/assets
+              gh release download "$tag" --repo "$UPSTREAM" --dir /tmp/assets || true
+              if [ -n "$(ls -A /tmp/assets)" ]; then
+                gh release upload "$tag" --repo "$GITHUB_REPOSITORY" /tmp/assets/* --clobber
+              fi
+            fi
+          done

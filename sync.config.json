@@ -1,0 +1,10 @@
+{
+  "upstream": {
+    "repository": "kushagrasinghx/BitChord",
+    "defaultBranch": "main"
+  },
+  "mirrorBranch": "mirror",
+  "syncTags": true,
+  "syncReleases": true,
+  "syncReleaseAssets": false
+}
